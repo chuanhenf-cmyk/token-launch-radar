@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by calibrated implied value</title>
+<meta name="description" content="A radar for protocols with no token yet: implied launch value calibrated from live-token peers in the same snapshot, with a costed farm plan for every row.">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <div class="brand">
+      <div class="mark" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div>
+        <h1>Token Launch Radar</h1>
+        <p class="tag">Protocols with no token yet, ranked by what a launch could be worth — calibrated from tokens that already trade.</p>
+      </div>
+    </div>
+    <div class="meta" id="meta"></div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="stats" id="stats" aria-label="Snapshot summary"></section>
+
+  <section class="method" aria-label="How the value model works">
+    <h2>How the number is built</h2>
+    <div class="method-grid">
+      <div><strong>1 · Calibrate, don't guess</strong>
+        <p id="method-cal">Live-token protocols in this snapshot price a token at a median market-cap / TVL ratio. Each pre-token row uses its own category's median, shrunk toward the global median when the peer sample is thin.</p></div>
+      <div><strong>2 · Bounded adjustments</strong>
+        <p>Three small multipliers, all from the snapshot: 7-day TVL momentum (0.875–1.20×), maturity — how long it has run tokenless (0.75–1.00×), and chain breadth (1.00–1.18×). Nothing can run away.</p></div>
+      <div><strong>3 · Read it honestly</strong>
+        <p>Implied value is a <em>what-if</em>: “if a token launched at peer pricing today”. It is not a prediction that a token, points programme or airdrop will ever exist. Confidence shows how much peer evidence backs each row.</p></div>
+    </div>
+    <p class="formula" id="formula"></p>
+  </section>
+
+  <section class="controls" aria-label="Filter and sort the board">
+    <label>Search <input id="q" type="search" placeholder="name or slug…" autocomplete="off"></label>
+    <label>Category <select id="cat"><option value="">All categories</option></select></label>
+    <label>Chain <select id="chain"><option value="">All chains</option></select></label>
+    <label>Min TVL
+      <select id="mintvl">
+        <option value="0">Any</option><option value="10000000">$10M+</option>
+        <option value="50000000">$50M+ (watchlist floor)</option>
+        <option value="250000000">$250M+</option><option value="1000000000">$1B+</option>
+      </select></label>
+    <label>Confidence
+      <select id="conf"><option value="">Any</option><option>high</option><option>medium</option><option>low</option></select></label>
+    <label class="check"><input id="watch" type="checkbox"> Watchlist only</label>
+    <label>Sort
+      <select id="sort">
+        <option value="rank">Implied value (rank)</option><option value="tvl">TVL</option>
+        <option value="change">7-day change</option><option value="age">Age</option>
+        <option value="ratio">Implied / TVL</option>
+      </select></label>
+    <button id="reset" type="button">Reset</button>
+    <span class="count" id="count" role="status"></span>
+  </section>
+
+  <div class="layout">
+    <section class="board" aria-label="Ranked board">
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th class="num">#</th><th>Protocol</th><th>Category</th>
+            <th class="num">TVL</th><th class="num">7d</th><th class="num">Age</th>
+            <th class="num">Implied value</th><th class="num">×TVL</th><th>Confidence</th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <p class="note">Click any row for its detail view: model inputs, peer calibration and the full farm plan.
+      <span class="badge watch">W</span> = on the snapshot watchlist (TVL ≥ floor, no token, not a wrapped/staked product).
+      Rows without it are the early radar below the floor.</p>
+    </section>
+
+    <aside class="detail" id="detail" aria-label="Protocol detail"></aside>
+  </div>
+
+  <section class="panel" aria-label="Live-token peers used for calibration">
+    <h2>Calibration peers — tokens that already trade</h2>
+    <p class="note" id="live-note"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Protocol</th><th>Token</th><th>Category</th><th class="num">TVL</th>
+        <th class="num">Market cap</th><th class="num">mcap / TVL</th><th class="num">7d</th></tr></thead>
+        <tbody id="live"></tbody>
+      </table>
+    </div>
+    <h3>Category medians actually used</h3>
+    <div class="chips" id="cal-chips"></div>
+  </section>
+
+  <footer>
+    <p><strong>Risk, plainly:</strong> most protocols never issue a token, and farming costs real capital and gas with no guaranteed return.
+    TVL can leave, contracts can fail, and a launch can price far below peer medians. Never farm with money you cannot lose,
+    never pay to claim, and never enter a seed phrase anywhere. This page is information, not financial advice.</p>
+    <p class="note" id="source"></p>
+  </footer>
+</main>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
