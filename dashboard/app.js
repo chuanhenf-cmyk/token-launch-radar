@@ -37,22 +37,27 @@
   var top = D.rows[0];
   var watchTvl = D.rows.filter(function (r) { return r.on_watchlist; })
     .reduce(function (s, r) { return s + r.tvl_usd; }, 0);
+  var A = D.accounting;
   var stats = [
-    [D.universe, 'protocols in snapshot'],
+    [D.universe, 'protocols in snapshot, all accounted for'],
+    [A.ranked, 'ranked pre-token rows'],
+    [A.has_token, 'already have a token'],
+    [A.set_aside, 'set aside: wrapped, staked, bridge or exchange'],
     [D.watchlist_size + ' / ' + D.watchlist_size, 'watchlist covered'],
-    [D.board_size, 'ranked pre-token rows'],
-    [D.early_size, 'early rows below the floor'],
-    [usd(watchTvl), 'watchlist TVL tracked'],
     [top.name, '#1 · implied ' + usd(top.implied_value_usd)],
   ];
   $('stats').innerHTML = stats.map(function (s) {
     return '<div class="stat"><b>' + esc(s[0]) + '</b><span>' + esc(s[1]) + '</span></div>';
   }).join('');
 
-  $('method-cal').textContent = 'In this snapshot ' + D.calibration.global_n +
-    ' live-token protocols price a token at a median market-cap / TVL of ' + D.calibration.global_ratio +
-    '×. Each pre-token row uses its own category median, shrunk toward that global median when the peer sample is thin (weight n/(n+6)), with ratios winsorised to 0.005–3× so one outlier cannot set a category price.';
-  $('formula').textContent = 'implied = TVL × category mcap/TVL (shrunk) × momentum(0.875–1.20) × maturity(0.75–1.00) × chain breadth(1.00–1.18)';
+  var V = D.calibration.validation.splits;
+  $('method-cal').textContent = 'Big protocols trade at lower mcap/TVL multiples than small ones, so a flat multiple misprices both ends. ' +
+    'The base value is a size curve, exp(' + D.calibration.intercept + ' + ' + D.calibration.slope + '·ln TVL), fit on the ' +
+    D.calibration.global_n + ' live-token protocols in this snapshot. Held out split-half, its median fold error is ×' +
+    V[0].size_curve + ' / ×' + V[1].size_curve + ', against ×' + V[0].category_multiple + ' / ×' + V[1].category_multiple +
+    ' for a category-median multiple — which is why the curve prices the board.';
+  $('evidence').textContent = 'Accounting: ' + A.universe + ' = ' + A.ranked + ' ranked (' + A.above_floor + ' at or above the floor, ' + A.below_floor + ' early below it) + ' + A.has_token + ' with a token + ' + A.set_aside + ' set aside.';
+  $('formula').textContent = 'implied = exp(' + D.calibration.intercept + ' + ' + D.calibration.slope + '·ln TVL) × momentum(0.875–1.20) × maturity(0.75–1.00) × chain breadth(1.00–1.18)';
 
   // Filter option lists come from the board itself.
   var cats = {}, chains = {};
@@ -124,14 +129,14 @@
       '<dt>Implied launch value</dt><dd>' + usd(r.implied_value_usd) + '</dd>' +
       '<dt>TVL (snapshot)</dt><dd>' + usd(r.tvl_usd) + '</dd>' +
       '<dt>Implied / TVL</dt><dd>' + r.implied_ratio.toFixed(3) + '×</dd>' +
-      '<dt>Peer ratio used</dt><dd>' + m.ratio + '×</dd>' +
+      '<dt>Size-curve base / TVL</dt><dd>' + m.ratio + '×</dd>' +
       '<dt>Calibration source</dt><dd>' + esc(m.ratio_source) + '</dd>' +
       '<dt>Momentum ×</dt><dd>' + m.momentum + ' (7d ' + (r.change_7d == null ? 'n/a' : r.change_7d.toFixed(1) + '%') + ')</dd>' +
       '<dt>Maturity ×</dt><dd>' + m.maturity + ' (age ' + age(r.age_days) + ')</dd>' +
       '<dt>Chain breadth ×</dt><dd>' + m.breadth + ' (' + r.chains.length + ' chains)</dd>' +
       '<dt>Listed since</dt><dd>' + esc(r.listed_at || 'not reported') + '</dd>' +
       '<dt>Confidence</dt><dd><span class="conf ' + r.confidence + '">' + r.confidence + '</span></dd></dl>' +
-      '<p class="note">What-if only: this prices a hypothetical token at peer medians. It does not say ' +
+      '<p class="note">What-if only: this prices a hypothetical token on the live-peer size curve. It does not say ' +
         esc(r.name) + ' will issue one, run points, or airdrop anything.</p>' +
       '<h3>Farm plan</h3><ol class="farm">' +
       r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol>';
@@ -149,21 +154,22 @@
     renderBoard();
   });
 
-  // Live peers + the category medians the model actually used.
+  // Live peers the curve was fit on + the held-out evidence for the curve.
   $('live-note').textContent = 'These already trade, so they are never ranked on the board. They exist here as evidence: ' +
-    'the median mcap/TVL of ' + D.calibration.global_n + ' such protocols is ' + D.calibration.global_ratio +
-    '×, and each category median below is shrunk toward it by sample size.';
+    'the size curve is fit on all ' + D.calibration.global_n + ' of them (their median mcap/TVL is ' +
+    D.calibration.global_ratio + '×, shown only for contrast — a flat multiple is what the curve replaces).';
   $('live').innerHTML = D.live.map(function (p) {
     return '<tr><td><span class="name">' + esc(p.name) + '</span><div class="sub">' +
       esc(p.chains.slice(0, 2).join(' · ')) + '</div></td><td>' + esc(p.symbol || '—') + '</td><td>' +
       esc(p.category || '—') + '</td><td class="num">' + usd(p.tvl_usd) + '</td><td class="num">' +
       usd(p.mcap_usd) + '</td><td class="num">' + p.ratio + '×</td><td class="num">' + pct(p.change_7d) + '</td></tr>';
   }).join('');
-  $('cal-chips').innerHTML = D.calibration.categories.filter(function (c) { return c.n >= 2; })
-    .map(function (c) {
-      return '<span class="chip">' + esc(c.category) + ' <b>' + c.shrunk_ratio + '×</b> ' +
-        '<span class="sub">median ' + c.median_ratio + '×, n=' + c.n + '</span></span>';
-    }).join('');
+  $('cal-chips').innerHTML = V.map(function (s, i) {
+      return '<span class="chip">split ' + (i + 1) + ' (train ' + s.train_n + ' → test ' + s.test_n + ') ' +
+        '<b>size curve ×' + s.size_curve + '</b> <span class="sub">category multiple ×' + s.category_multiple +
+        ' · global multiple ×' + s.global_multiple + '</span></span>';
+    }).join('') + '<span class="chip"><span class="sub">' + esc(D.calibration.validation.method) +
+      '; lower is better, ×1 would be exact. Bounded adjustments are not part of this validation.</span></span>';
 
   // Deep-linkable states (also how the three screenshots are taken): ?detail=<slug>,
   // ?category=..&chain=..&q=..&watch=1&sort=..
