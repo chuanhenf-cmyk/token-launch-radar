@@ -91,7 +91,8 @@ process.stdout.write(
   `token radar: snapshot ${snapshot.as_of}, ${snapshot.protocols.length} protocols, ` +
   `watchlist ${snapshot.watchlist.length} covered, board ${board.length} rows ` +
   `(${board.filter((r) => !r.on_watchlist).length} early), ` +
-  `calibration global mcap/TVL ${calibration.global_ratio} from ${calibration.global_n} live peers\n` +
+  `size curve exp(${calibration.intercept} + ${calibration.slope}·ln TVL) from ${calibration.global_n} live peers, ` +
+  `held-out fold error x${calibration.validation.splits.map((s) => s.size_curve).join('/x')}\n` +
   `token radar: #1 ${top.name} implied $${top.implied_value_usd.toLocaleString('en-US')} ` +
   `(TVL $${top.tvl_usd.toLocaleString('en-US')}, ratio ${top.model.ratio})\n` +
   `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), ` +
