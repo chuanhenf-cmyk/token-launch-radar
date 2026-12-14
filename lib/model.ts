@@ -1,21 +1,27 @@
-// Calibrated token-launch radar model.
+// Calibrated token-launch radar model (size curve).
 //
-// Idea: do not invent a universal multiple. The snapshot itself contains protocols whose token
-// already trades, so their market-cap / TVL ratios are the market's own pricing of "a token on top
-// of this much TVL". For each pre-token protocol we take the median ratio of live peers in the same
-// DefiLlama category (shrunk toward the global median when the category sample is thin), then apply
-// three small, bounded adjustments the snapshot supports: 7-day TVL momentum, how long the protocol
-// has run without a token (maturity), and chain breadth. Every input is a snapshot field; no name
-// is special-cased and nothing here predicts that a token will ever exist.
+// Idea: do not invent a universal multiple, and do not price every protocol at a flat
+// mcap/TVL ratio either — in this snapshot big protocols trade at systematically lower
+// multiples than small ones. The snapshot's own live-token protocols say so: regressing
+// ln(market cap) on ln(TVL) over the 119 that already trade gives a slope well below 1.
+// That size curve is the base price for a hypothetical launch; three small, bounded
+// adjustments the snapshot supports (7-day TVL momentum, maturity, chain breadth) sit
+// on top. Every input is a snapshot field; no name is special-cased and nothing here
+// predicts that a token will ever exist.
 //
-//   ratio      = exp( w*ln(category median mcap/TVL) + (1-w)*ln(global median) ), w = n/(n+6)
+//   base       = exp(intercept + slope * ln(TVL))     (OLS on live-token peers)
 //   momentum   = 1 + 0.0025 * clamp(change_7d, -50, 80)          -> 0.875 .. 1.20
 //   maturity   = 0.75 + 0.25 * min(age_days, 730)/730            -> 0.75 .. 1.00 (unknown age: 0.875)
 //   breadth    = 1 + 0.02 * min(chains-1, 9)                     -> 1.00 .. 1.18
-//   implied    = TVL * ratio * momentum * maturity * breadth
+//   implied    = base * momentum * maturity * breadth
 //
-// Live ratios are winsorised to [0.005, 3] before medians so one outlier token cannot set a
-// category's price. A confidence label records how much evidence backs each row.
+// Why this base and not a peer multiple: split-half held-out validation on the live
+// peers (train on one slug-parity half, predict the other, both ways) gives a median
+// fold error of x3.70 / x3.35 for the size curve, against x5.64 / x4.97 for the
+// category-median multiple and x5.14 / x4.73 for one global multiple. The validation
+// is recomputed from the snapshot at build time (calibrate() below) and shown on the
+// dashboard, so the claim can be checked against the same frozen data. The bounded
+// adjustments are not part of that validation; they only nudge rows within +/-20%.
 
 export interface SnapshotProtocol {
   slug: string; name: string; category: string | null; chains: string[];
@@ -27,8 +33,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[]; watchlist: string[];
 }
 
-export const MODEL_VERSION = 'calibrated-2';
-export const EARLY_ROWS = 140;   // pre-token rows below the watchlist floor, by TVL
+export const MODEL_VERSION = 'size-curve-1';
 export const LIVE_ROWS = 30;     // live-token peers shown for contrast, by market cap
 
 const RATIO_MIN = 0.005, RATIO_MAX = 3, SHRINK_K = 6;
@@ -65,17 +70,34 @@ export function isRankable(p: SnapshotProtocol): boolean {
     && !VERSIONED.test(p.name) && !WRAPPED_WORD.test(p.name) && !EXCHANGE_PREFIX.test(p.name);
 }
 
+export interface ValidationSplit {
+  train_n: number; test_n: number;
+  global_multiple: number; category_multiple: number; size_curve: number;
+}
 export interface Calibration {
   global_ratio: number; global_n: number;
+  intercept: number; slope: number;
   by_category: Record<string, { n: number; median_ratio: number; shrunk_ratio: number }>;
+  validation: { method: string; splits: ValidationSplit[] };
 }
 
-/** Median live mcap/TVL per category, shrunk toward the global median in log space. */
-export function calibrate(snapshot: Snapshot): Calibration {
-  const live = snapshot.protocols.filter((p) =>
-    p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX');
-  const ratioOf = (p: SnapshotProtocol) => clamp(p.mcap_usd! / p.tvl_usd, RATIO_MIN, RATIO_MAX);
-  const globalRatio = median(live.map(ratioOf));
+type LivePeer = SnapshotProtocol & { mcap_usd: number };
+const livePeersOf = (snapshot: Snapshot): LivePeer[] => snapshot.protocols.filter((p) =>
+  p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX') as LivePeer[];
+const ratioOf = (p: LivePeer) => clamp(p.mcap_usd / p.tvl_usd, RATIO_MIN, RATIO_MAX);
+
+/** OLS fit of ln(market cap) on ln(TVL): the size curve. */
+function fitSizeCurve(live: LivePeer[]): { intercept: number; slope: number } {
+  const xs = live.map((p) => Math.log(p.tvl_usd)), ys = live.map((p) => Math.log(p.mcap_usd));
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let num = 0, den = 0;
+  xs.forEach((x, i) => { num += (x - mx) * (ys[i]! - my); den += (x - mx) ** 2; });
+  const slope = den > 0 ? num / den : 0;
+  return { intercept: my - slope * mx, slope };
+}
+
+function categoryRatios(live: LivePeer[], globalRatio: number) {
   const groups = new Map<string, number[]>();
   for (const p of live) {
     const key = p.category ?? 'Uncategorised';
@@ -90,7 +112,47 @@ export function calibrate(snapshot: Snapshot): Calibration {
       shrunk_ratio: round(Math.exp(w * Math.log(med) + (1 - w) * Math.log(globalRatio)), 4),
     };
   }
-  return { global_ratio: round(globalRatio, 4), global_n: live.length, by_category: byCategory };
+  return byCategory;
+}
+
+const medianFoldError = (test: LivePeer[], predict: (p: LivePeer) => number) =>
+  round(median(test.map((p) => Math.exp(Math.abs(Math.log(predict(p) / p.mcap_usd))))), 2);
+
+/** Split-half held-out check, both ways: can each base model price live peers it never saw? */
+function validate(live: LivePeer[]): Calibration['validation'] {
+  const sorted = [...live].sort((a, b) => a.slug.localeCompare(b.slug));
+  const halves = [sorted.filter((_, i) => i % 2 === 0), sorted.filter((_, i) => i % 2 === 1)];
+  const splits = halves.map((test, i) => {
+    const train = halves[1 - i]!;
+    const globalRatio = median(train.map(ratioOf));
+    const cats = categoryRatios(train, globalRatio);
+    const fit = fitSizeCurve(train);
+    return {
+      train_n: train.length, test_n: test.length,
+      global_multiple: medianFoldError(test, (p) => p.tvl_usd * globalRatio),
+      category_multiple: medianFoldError(test, (p) =>
+        p.tvl_usd * (cats[p.category ?? 'Uncategorised']?.shrunk_ratio ?? globalRatio)),
+      size_curve: medianFoldError(test, (p) =>
+        Math.exp(fit.intercept + fit.slope * Math.log(p.tvl_usd))),
+    };
+  });
+  return {
+    method: 'split-half by slug parity on live-token peers, median fold error, both directions',
+    splits,
+  };
+}
+
+/** Size-curve fit on all live peers, plus the held-out evidence for choosing it. */
+export function calibrate(snapshot: Snapshot): Calibration {
+  const live = livePeersOf(snapshot);
+  const globalRatio = median(live.map(ratioOf));
+  const fit = fitSizeCurve(live);
+  return {
+    global_ratio: round(globalRatio, 4), global_n: live.length,
+    intercept: round(fit.intercept, 4), slope: round(fit.slope, 4),
+    by_category: categoryRatios(live, globalRatio),
+    validation: validate(live),
+  };
 }
 
 export interface Scored {
@@ -100,21 +162,24 @@ export interface Scored {
 }
 
 export function score(p: SnapshotProtocol, asOf: string, cal: Calibration): Scored {
-  const cat = cal.by_category[p.category ?? 'Uncategorised'];
-  const ratio = cat ? cat.shrunk_ratio : cal.global_ratio;
-  const peerN = cat ? cat.n : 0;
+  const base = Math.exp(cal.intercept + cal.slope * Math.log(Math.max(p.tvl_usd, 1)));
+  const ratio = round(base / Math.max(p.tvl_usd, 1), 4);
+  const peerN = cal.by_category[p.category ?? 'Uncategorised']?.n ?? 0;
   const momentum = 1 + 0.0025 * clamp(p.change_7d ?? 0, -50, 80);
   const age = ageDays(asOf, p.listed_at);
   const maturity = age === null ? 0.875 : 0.75 + 0.25 * (Math.min(age, 730) / 730);
   const breadth = 1 + 0.02 * Math.min(Math.max(p.chains.length - 1, 0), 9);
-  const implied = Math.max(1, Math.round(p.tvl_usd * ratio * momentum * maturity * breadth));
-  // Confidence: peer evidence first, then whether age is known and momentum is not extreme.
-  let points = peerN >= 8 ? 2 : peerN >= 3 ? 1 : 0;
+  const implied = Math.max(1, Math.round(base * momentum * maturity * breadth));
+  const v = cal.validation.splits;
+  // Confidence: size (inside the range the curve was fit on), known age, calm momentum.
+  let points = p.tvl_usd >= 5e7 ? 2 : p.tvl_usd >= 1e7 ? 1 : 0;
   if (age !== null) points += 1;
   if (p.change_7d !== null && Math.abs(p.change_7d) <= 25) points += 1;
   return {
     implied, ratio, peer_n: peerN,
-    ratio_source: cat ? `${p.category} peers (n=${peerN}, shrunk to global)` : 'global live median (no category peers)',
+    ratio_source: `size curve exp(${cal.intercept} + ${cal.slope}·ln TVL) fit on ${cal.global_n} live peers; ` +
+      `held-out median fold error ×${v[0]!.size_curve}/×${v[1]!.size_curve} vs category multiple ` +
+      `×${v[0]!.category_multiple}/×${v[1]!.category_multiple}`,
     momentum: round(momentum, 4), maturity: round(maturity, 4), breadth: round(breadth, 4), age,
     confidence: points >= 4 ? 'high' : points >= 2 ? 'medium' : 'low',
   };
@@ -179,18 +244,16 @@ export interface BoardRow {
 }
 
 export function buildBoard(snapshot: Snapshot, cal: Calibration): BoardRow[] {
-  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watch = new Set(snapshot.watchlist);
+  // Every rankable pre-token protocol is ranked: the watchlist, the above-floor
+  // protocols the watchlist does not name, and the early rows below the floor.
+  // (v2 ranked only watchlist + below-floor and missed 19 above-floor rows.)
   const chosen = new Map<string, SnapshotProtocol>();
+  for (const p of snapshot.protocols) if (isRankable(p)) chosen.set(p.slug, p);
   for (const slug of snapshot.watchlist) {
-    const p = index.get(slug);
-    if (p) chosen.set(slug, p);
+    const p = snapshot.protocols.find((x) => x.slug === slug);
+    if (p) chosen.set(p.slug, p);
   }
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || a.slug.localeCompare(b.slug))
-    .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => ({ p, s: score(p, snapshot.as_of, cal) }));
   scored.sort((a, b) => b.s.implied - a.s.implied || a.p.slug.localeCompare(b.p.slug));
@@ -261,6 +324,22 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
+
+/** Every protocol in the snapshot lands in exactly one lane; the lanes sum to the universe. */
+export function accounting(snapshot: Snapshot, board: BoardRow[]) {
+  const ranked = new Set(board.map((r) => r.slug));
+  let hasToken = 0, setAside = 0;
+  for (const p of snapshot.protocols) {
+    if (ranked.has(p.slug)) continue;
+    if (isPreToken(p)) setAside += 1; else hasToken += 1;
+  }
+  return { universe: snapshot.protocols.length, ranked: board.length,
+           has_token: hasToken, set_aside: setAside,
+           above_floor: board.filter((r) => r.tvl_usd >= snapshot.floor_usd).length,
+           below_floor: board.filter((r) => r.tvl_usd < snapshot.floor_usd).length };
+}
+
+
 export function radarData(snapshot: Snapshot, cal: Calibration, board: BoardRow[]) {
   const cats = Object.entries(cal.by_category)
     .map(([category, v]) => ({ category, ...v })).sort((a, b) => b.n - a.n);
@@ -270,7 +349,9 @@ export function radarData(snapshot: Snapshot, cal: Calibration, board: BoardRow[
     universe: snapshot.protocols.length, watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: board.filter((r) => !r.on_watchlist).length,
-    calibration: { global_ratio: cal.global_ratio, global_n: cal.global_n, categories: cats },
+    accounting: accounting(snapshot, board),
+    calibration: { global_ratio: cal.global_ratio, global_n: cal.global_n,
+      intercept: cal.intercept, slope: cal.slope, validation: cal.validation, categories: cats },
     rows: board, live: livePeers(snapshot),
   };
 }
